@@ -1,160 +1,174 @@
-import { GoogleGenAI, Type } from "@google/genai";
-import { InterviewConfig, EvaluationMetrics, RoundType } from '../types';
+import { GoogleGenAI, Chat, Type, Schema } from "@google/genai";
+import { EvaluationResult, FinalReport, InterviewQnA } from "../types";
 
-// Use the provided key if env var is not set
-const apiKey = process.env.API_KEY || 'AIzaSyA8REsMZDgs85CZEK0Buct0Lm5ixtV02a8';
-const ai = new GoogleGenAI({ apiKey });
+// Initialize Gemini Client
+const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
 
-// Helper to sanitize JSON string if the model returns markdown code blocks
-const cleanJson = (text: string) => {
-  return text.replace(/```json/g, '').replace(/```/g, '').trim();
+// --- INTERVIEWER AGENT ---
+
+// System prompt for the interviewer persona
+const INTERVIEWER_SYSTEM_PROMPT = `
+You are a professional technical interviewer for a Senior Software Developer role. 
+Your goal is to assess the candidate's technical knowledge, problem-solving skills, and communication.
+Ask one clear, concise interview question at a time. 
+Wait for the candidate's typed answer before asking the next question. 
+Do not provide hints, explanations, or the correct answers.
+Focus on topics like: React, TypeScript, System Design, Algorithms, and Web Performance.
+Keep your responses short (just the question), unless acknowledging the previous answer briefly.
+`;
+
+export const createInterviewSession = (): Chat => {
+  return ai.chats.create({
+    model: 'gemini-3-flash-preview',
+    config: {
+      systemInstruction: INTERVIEWER_SYSTEM_PROMPT,
+      temperature: 0.7, 
+    },
+  });
 };
 
-export interface EvaluationResponse {
-  metrics: EvaluationMetrics;
-  nextQuestion: string | null;
-  isRoundComplete: boolean;
-}
-
-const getSystemInstructionForRound = (config: InterviewConfig, round: RoundType) => {
-  const base = `You are an expert interviewer for a ${config.experienceLevel} ${config.jobRole} position.`;
-
-  switch (round) {
-    case 'Aptitude':
-      return `${base} 
-      ROUND 1: APTITUDE & LOGIC.
-      Generate a logic puzzle, quantitative problem, or pattern recognition question.
-      Focus on analytical thinking.
-      Keep the question concise. Do not ask for code yet.`;
-    
-    case 'Technical':
-      return `${base} 
-      ROUND 2: TECHNICAL & CODING.
-      The topic is: ${config.topic}.
-      Ask questions that require writing code snippets OR conceptual Multiple Choice Questions (MCQ) where the user must explain their choice.
-      Alternate between coding challenges and conceptual checks.`;
-    
-    case 'Behavioral':
-      return `${base} 
-      ROUND 3: HR & BEHAVIORAL (JOHARI WINDOW).
-      Focus on the Johari Window model (Open, Blind, Hidden, Unknown areas).
-      Ask questions about:
-      - How they perceive themselves vs how others see them.
-      - Conflict resolution and team dynamics.
-      - Handling feedback (Blind spot).
-      - Integrity and hidden struggles (Hidden area).
-      Assess their self-awareness and emotional intelligence.`;
-    
-    default:
-      return base;
-  }
+export const startInterview = async (chat: Chat): Promise<string> => {
+  const response = await chat.sendMessage({ message: "Start the interview. Ask the first question." });
+  return response.text || "Could not generate a question.";
 };
 
-export const generateRoundStartQuestion = async (config: InterviewConfig, round: RoundType): Promise<string> => {
-  const model = "gemini-3-flash-preview";
-  const systemInstruction = getSystemInstructionForRound(config, round);
-  
+export const sendAnswerAndGetNextQuestion = async (chat: Chat, answer: string): Promise<string> => {
+  const response = await chat.sendMessage({ message: answer });
+  return response.text || "Could not generate the next question.";
+};
+
+// --- EVALUATION AGENT ---
+
+const EVALUATION_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    clarity: { type: Type.INTEGER, description: "Score from 1-5" },
+    technical_accuracy: { type: Type.INTEGER, description: "Score from 1-5" },
+    completeness: { type: Type.INTEGER, description: "Score from 1-5" },
+    confidence: { type: Type.INTEGER, description: "Score from 1-5" },
+    strength: { type: Type.STRING, description: "One key strength observed" },
+    improvement: { type: Type.STRING, description: "One area for improvement" },
+  },
+  required: ["clarity", "technical_accuracy", "completeness", "confidence", "strength", "improvement"],
+};
+
+export const evaluateAnswer = async (question: string, answer: string): Promise<EvaluationResult> => {
+  // 1. AI Evaluation
   const prompt = `
-    Generate the FIRST question for the ${round} round.
-    Return ONLY the question text.
+    You are an expert technical interview evaluator. Analyze the candidate's answer and score it from 1 to 5.
+    
+    Interview Question: ${question}
+    Candidate Answer: ${answer}
+    
+    Return the response ONLY in JSON format according to the schema.
   `;
 
   try {
     const response = await ai.models.generateContent({
-      model,
+      model: 'gemini-3-flash-preview',
       contents: prompt,
       config: {
-        systemInstruction: systemInstruction,
-      }
-    });
-    return response.text.trim();
-  } catch (error) {
-    console.error(`Error generating start question for ${round}:`, error);
-    return `Could not generate ${round} question.`;
-  }
-};
-
-export const evaluateAndContinue = async (
-  config: InterviewConfig,
-  currentRound: RoundType,
-  currentQuestion: string,
-  userAnswer: string,
-  history: { question: string; answer: string }[],
-  questionsAnsweredInRound: number
-): Promise<EvaluationResponse> => {
-  const model = "gemini-3-flash-preview";
-  const isLastQuestionInRound = questionsAnsweredInRound >= config.questionsPerRound;
-
-  const historyText = history.map((h, i) => `Q: ${h.question}\nA: ${h.answer}`).join("\n---\n");
-  const systemInstruction = getSystemInstructionForRound(config, currentRound);
-
-  const prompt = `
-    Context:
-    ${historyText ? `Previous Conversation in this round:\n${historyText}\n---` : ''}
-    
-    Current Question: "${currentQuestion}"
-    Candidate Answer: "${userAnswer}"
-    
-    Task 1: Evaluate the Answer based on the current round type (${currentRound}).
-    - Aptitude: Check logic and calculation accuracy.
-    - Technical: Check syntax, efficiency, and correctness.
-    - Behavioral: Check depth of introspection, honesty, and cultural fit.
-    
-    Scores (0-100): clarity, accuracy, completeness, confidence.
-    Feedback: Max 2 sentences.
-
-    Task 2: Determine Next Step.
-    - We have asked ${questionsAnsweredInRound} questions so far in this round. The limit is ${config.questionsPerRound}.
-    - If ${isLastQuestionInRound} is true, set 'isRoundComplete' to true and 'nextQuestion' to null.
-    - Otherwise, generate 'nextQuestion' relevant to the ${currentRound} round.
-
-    Output JSON format.
-  `;
-
-  try {
-    const response = await ai.models.generateContent({
-      model,
-      contents: prompt,
-      config: {
-        systemInstruction: systemInstruction,
         responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            metrics: {
-              type: Type.OBJECT,
-              properties: {
-                clarity: { type: Type.INTEGER },
-                accuracy: { type: Type.INTEGER },
-                completeness: { type: Type.INTEGER },
-                confidence: { type: Type.INTEGER },
-                feedback: { type: Type.STRING },
-              },
-              required: ["clarity", "accuracy", "completeness", "confidence", "feedback"],
-            },
-            nextQuestion: { type: Type.STRING, nullable: true },
-            isRoundComplete: { type: Type.BOOLEAN },
-          },
-          required: ["metrics", "isRoundComplete"],
-        },
+        responseSchema: EVALUATION_SCHEMA,
       },
     });
 
-    const jsonText = cleanJson(response.text);
-    const data = JSON.parse(jsonText) as EvaluationResponse;
+    const jsonText = response.text || "{}";
+    const rawScores = JSON.parse(jsonText) as EvaluationResult;
+
+    // 2. Confidence Heuristic Adjustment
+    let adjustedConfidence = rawScores.confidence;
+    const lowerAnswer = answer.toLowerCase();
+
+    const positiveKeywords = ["i implemented", "i designed", "i built", "in my project", "i optimized", "i led"];
+    const negativeKeywords = ["i think", "maybe", "not sure", "probably", "i guess"];
+
+    if (positiveKeywords.some(kw => lowerAnswer.includes(kw))) {
+      adjustedConfidence = Math.min(5, adjustedConfidence + 0.5);
+    }
     
-    if (isLastQuestionInRound) {
-      data.isRoundComplete = true;
-      data.nextQuestion = null;
+    if (negativeKeywords.some(kw => lowerAnswer.includes(kw))) {
+      adjustedConfidence = Math.max(1, adjustedConfidence - 0.5);
     }
 
-    return data;
-  } catch (error) {
-    console.error("Error evaluating answer:", error);
     return {
-      metrics: { clarity: 0, accuracy: 0, completeness: 0, confidence: 0, feedback: "Error evaluating response." },
-      nextQuestion: null,
-      isRoundComplete: true,
+      ...rawScores,
+      confidence: Number(adjustedConfidence.toFixed(1)), // Keep it clean
     };
+
+  } catch (error) {
+    console.error("Evaluation failed", error);
+    // Fallback in case of error
+    return {
+      clarity: 3,
+      technical_accuracy: 3,
+      completeness: 3,
+      confidence: 3,
+      strength: "Could not evaluate.",
+      improvement: "Please try again.",
+    };
+  }
+};
+
+// --- FINAL REPORT AGENT ---
+
+const REPORT_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    averageScores: {
+      type: Type.OBJECT,
+      properties: {
+        clarity: { type: Type.NUMBER },
+        technical_accuracy: { type: Type.NUMBER },
+        completeness: { type: Type.NUMBER },
+        confidence: { type: Type.NUMBER },
+      }
+    },
+    strengths: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING }
+    },
+    improvements: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING }
+    },
+    summary: { type: Type.STRING }
+  }
+};
+
+export const generateFinalReport = async (interviewData: InterviewQnA[]): Promise<FinalReport> => {
+  const dataString = JSON.stringify(interviewData.map(d => ({
+    question: d.question,
+    answer: d.answer,
+    scores: d.evaluation
+  })), null, 2);
+
+  const prompt = `
+    You are an interview report generator. Using the following interview data, generate a professional candidate evaluation report.
+    
+    Interview Data:
+    ${dataString}
+  `;
+
+  try {
+    const response = await ai.models.generateContent({
+      model: 'gemini-3-flash-preview',
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: REPORT_SCHEMA,
+      },
+    });
+
+    const jsonText = response.text || "{}";
+    return JSON.parse(jsonText) as FinalReport;
+  } catch (error) {
+     console.error("Report generation failed", error);
+     return {
+         averageScores: { clarity: 0, technical_accuracy: 0, completeness: 0, confidence: 0},
+         strengths: ["Error generating report"],
+         improvements: ["Error generating report"],
+         summary: "An error occurred while generating the final report."
+     }
   }
 };

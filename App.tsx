@@ -1,186 +1,149 @@
-import React, { useState } from 'react';
-import { AppState, InterviewConfig, InterviewTurn, RoundType } from './types';
-import { SetupForm } from './components/SetupForm';
-import { InterviewSession } from './components/InterviewSession';
-import { Scorecard } from './components/Scorecard';
-import { generateRoundStartQuestion, evaluateAndContinue } from './services/geminiService';
-import { Loader2 } from 'lucide-react';
+import React, { useState, useCallback } from 'react';
+import { 
+  createInterviewSession, 
+  startInterview, 
+  sendAnswerAndGetNextQuestion, 
+  evaluateAnswer, 
+  generateFinalReport 
+} from './services/geminiService';
+import WelcomeScreen from './components/WelcomeScreen';
+import InterviewSession from './components/InterviewSession';
+import Scorecard from './components/Scorecard';
+import { AppState, InterviewQnA, MAX_QUESTIONS, FinalReport } from './types';
+import { Chat } from '@google/genai';
 
-const generateId = () => Math.random().toString(36).substr(2, 9);
+function App() {
+  const [appState, setAppState] = useState<AppState>(AppState.WELCOME);
+  const [isLoading, setIsLoading] = useState(false);
+  const [chatSession, setChatSession] = useState<Chat | null>(null);
+  
+  const [currentQuestionNumber, setCurrentQuestionNumber] = useState(0);
+  const [currentQuestion, setCurrentQuestion] = useState<string>("");
+  const [interviewData, setInterviewData] = useState<InterviewQnA[]>([]);
+  const [finalReport, setFinalReport] = useState<FinalReport | null>(null);
 
-const App: React.FC = () => {
-  const [appState, setAppState] = useState<AppState>(AppState.SETUP);
-  const [config, setConfig] = useState<InterviewConfig | null>(null);
-  const [turns, setTurns] = useState<InterviewTurn[]>([]);
-  const [currentRound, setCurrentRound] = useState<RoundType>('Aptitude');
-  const [isProcessing, setIsProcessing] = useState(false);
-
-  // Helper to generate the start question for a round
-  const generateNextRound = async (round: RoundType, currentConfig: InterviewConfig) => {
+  const handleStartInterview = async () => {
+    setIsLoading(true);
     try {
-      const firstQ = await generateRoundStartQuestion(currentConfig, round);
-      return {
-        id: generateId(),
-        round: round,
-        question: firstQ,
-        answer: null,
-        evaluation: null,
-        timestamp: Date.now(),
-        timeTakenMs: 0
-      } as InterviewTurn;
-    } catch (e) {
-      console.error("Failed to generate round", e);
-      return {
-        id: generateId(),
-        round: round,
-        question: "Could not generate question. Please restart.",
-        answer: null,
-        evaluation: null,
-        timestamp: Date.now(),
-        timeTakenMs: 0
-      } as InterviewTurn;
+      const chat = createInterviewSession();
+      setChatSession(chat);
+      const firstQuestion = await startInterview(chat);
+      
+      setCurrentQuestion(firstQuestion);
+      setCurrentQuestionNumber(1);
+      setInterviewData([]);
+      setAppState(AppState.INTERVIEW);
+    } catch (error) {
+      console.error("Failed to start interview:", error);
+      alert("Failed to initialize the AI interviewer. Please check your API Key.");
+    } finally {
+      setIsLoading(false);
     }
-  };
-
-  const handleStart = async (newConfig: InterviewConfig) => {
-    setIsProcessing(true);
-    setConfig(newConfig);
-    
-    // Generate the first turn BEFORE switching state to prevent render crash
-    const firstTurn = await generateNextRound('Aptitude', newConfig);
-    
-    setTurns([firstTurn]);
-    setCurrentRound('Aptitude');
-    setAppState(AppState.INTERVIEW);
-    setIsProcessing(false);
-  };
-
-  const handleAnswer = async (answerText: string, timeTakenMs: number) => {
-    if (!config) return;
-
-    // 1. Update current turn
-    const currentTurnIndex = turns.findIndex(t => t.answer === null);
-    if (currentTurnIndex === -1) return;
-
-    const currentTurn = turns[currentTurnIndex];
-    const updatedTurns = [...turns];
-    updatedTurns[currentTurnIndex] = { 
-        ...currentTurn, 
-        answer: answerText,
-        timeTakenMs: timeTakenMs 
-    };
-    setTurns(updatedTurns);
-    setIsProcessing(true);
-
-    // 2. Prepare history for THIS round only
-    const roundHistory = updatedTurns
-        .filter(t => t.round === currentRound)
-        .map(t => ({
-            question: t.question,
-            answer: t.answer || '',
-        }));
-
-    // 3. AI Evaluation
-    const evaluationResult = await evaluateAndContinue(
-        config,
-        currentRound,
-        currentTurn.question,
-        answerText,
-        roundHistory,
-        roundHistory.length // questions answered so far in this round
-    );
-
-    // 4. Update Evaluation
-    updatedTurns[currentTurnIndex].evaluation = evaluationResult.metrics;
-    setTurns(updatedTurns); // Update state with evaluation immediately
-
-    // 5. Flow Logic
-    if (evaluationResult.isRoundComplete) {
-        let nextRound: RoundType | null = null;
-        
-        if (currentRound === 'Aptitude') {
-             nextRound = 'Technical';
-        } else if (currentRound === 'Technical') {
-             nextRound = 'Behavioral';
-        }
-
-        if (nextRound) {
-            setCurrentRound(nextRound);
-            // Generate first question for next round
-            const nextTurn = await generateNextRound(nextRound, config);
-            setTurns([...updatedTurns, nextTurn]);
-        } else {
-             // All rounds done
-             setAppState(AppState.REPORT);
-        }
-    } else {
-        // Continue current round
-        const nextTurn: InterviewTurn = {
-            id: generateId(),
-            round: currentRound,
-            question: evaluationResult.nextQuestion || "Next question...",
-            answer: null,
-            evaluation: null,
-            timestamp: Date.now(),
-            timeTakenMs: 0
-        };
-        setTurns([...updatedTurns, nextTurn]);
-    }
-
-    setIsProcessing(false);
   };
 
   const handleRestart = () => {
-    setTurns([]);
-    setConfig(null);
-    setCurrentRound('Aptitude');
-    setAppState(AppState.SETUP);
+    setAppState(AppState.WELCOME);
+    setInterviewData([]);
+    setCurrentQuestionNumber(0);
+    setChatSession(null);
+    setFinalReport(null);
   };
 
+  const processAnswer = useCallback(async (answer: string) => {
+    if (!chatSession) return;
+    setIsLoading(true);
+
+    try {
+      // Parallel execution: Evaluate answer AND Get next question
+      // 1. Evaluate current answer
+      const evaluationPromise = evaluateAnswer(currentQuestion, answer);
+      
+      // 2. Determine next step (Get next Q or Finish)
+      const isLastQuestion = currentQuestionNumber >= MAX_QUESTIONS;
+      let nextQuestionPromise: Promise<string> | Promise<null> = Promise.resolve(null);
+
+      if (!isLastQuestion) {
+        nextQuestionPromise = sendAnswerAndGetNextQuestion(chatSession, answer);
+      }
+
+      const [evaluation, nextQuestion] = await Promise.all([
+        evaluationPromise,
+        nextQuestionPromise
+      ]);
+
+      // Save Data
+      const newData: InterviewQnA = {
+        id: currentQuestionNumber,
+        question: currentQuestion,
+        answer: answer,
+        evaluation: evaluation
+      };
+
+      const updatedHistory = [...interviewData, newData];
+      setInterviewData(updatedHistory);
+
+      if (isLastQuestion) {
+        // Generate Report
+        const report = await generateFinalReport(updatedHistory);
+        setFinalReport(report);
+        setAppState(AppState.SCORECARD);
+      } else {
+        // Move to next question
+        if (nextQuestion) {
+          setCurrentQuestion(nextQuestion);
+          setCurrentQuestionNumber(prev => prev + 1);
+        }
+      }
+
+    } catch (error) {
+      console.error("Error processing answer:", error);
+      alert("Something went wrong processing your answer. Please try again.");
+    } finally {
+      setIsLoading(false);
+    }
+  }, [chatSession, currentQuestion, currentQuestionNumber, interviewData]);
+
+  // Main Render Switch
   return (
-    <div className="min-h-screen bg-dark text-slate-200">
-        <div className="fixed inset-0 pointer-events-none overflow-hidden">
-            <div className="absolute -top-[20%] -left-[10%] w-[50%] h-[50%] bg-primary/10 rounded-full blur-[100px]"></div>
-            <div className="absolute -bottom-[20%] -right-[10%] w-[50%] h-[50%] bg-secondary/10 rounded-full blur-[100px]"></div>
+    <div className="min-h-screen bg-gray-50 flex flex-col font-sans text-gray-900">
+      <header className="bg-white border-b border-gray-200 sticky top-0 z-50">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 bg-indigo-600 rounded-lg flex items-center justify-center text-white font-bold">AI</div>
+            <span className="font-bold text-xl tracking-tight text-gray-900">Interview Agent</span>
+          </div>
+          {appState === AppState.INTERVIEW && (
+             <div className="text-sm font-medium text-gray-500">
+               Session Active
+             </div>
+          )}
         </div>
+      </header>
 
-        <main className="relative z-10 container mx-auto px-4 py-8 md:py-12 min-h-screen flex flex-col justify-center">
-            
-            {appState === AppState.SETUP && (
-                <SetupForm onStart={handleStart} isLoading={isProcessing} />
-            )}
+      <main className="flex-grow">
+        {appState === AppState.WELCOME && (
+          <WelcomeScreen onStart={handleStartInterview} isStarting={isLoading} />
+        )}
 
-            {appState === AppState.INTERVIEW && config && (
-                <>
-                  {turns.length > 0 ? (
-                    <InterviewSession 
-                        config={config}
-                        turns={turns}
-                        currentTurnId={turns[turns.length - 1].id}
-                        isProcessing={isProcessing}
-                        currentRound={currentRound}
-                        onAnswer={handleAnswer}
-                    />
-                  ) : (
-                    <div className="flex flex-col items-center justify-center space-y-4">
-                      <Loader2 className="w-12 h-12 text-primary animate-spin" />
-                      <p className="text-slate-400">Initializing interview session...</p>
-                    </div>
-                  )}
-                </>
-            )}
+        {appState === AppState.INTERVIEW && (
+          <InterviewSession 
+            questionNumber={currentQuestionNumber}
+            question={currentQuestion}
+            isProcessing={isLoading}
+            onSubmitAnswer={processAnswer}
+          />
+        )}
 
-            {appState === AppState.REPORT && config && (
-                <Scorecard 
-                    config={config}
-                    turns={turns}
-                    onRestart={handleRestart}
-                />
-            )}
-
-        </main>
+        {appState === AppState.SCORECARD && finalReport && (
+          <Scorecard 
+            report={finalReport}
+            interviewData={interviewData}
+            onRestart={handleRestart}
+          />
+        )}
+      </main>
     </div>
   );
-};
+}
 
 export default App;

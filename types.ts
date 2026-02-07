@@ -1,32 +1,33 @@
-export type RoundType = 'Aptitude' | 'Technical' | 'Behavioral';
-
-export interface EvaluationMetrics {
-  clarity: number; // 0-100
-  accuracy: number; // 0-100
-  completeness: number; // 0-100
-  confidence: number; // 0-100
-  feedback: string;
+export interface EvaluationScores {
+  clarity: number;
+  technical_accuracy: number;
+  completeness: number;
+  confidence: number;
 }
 
-export interface InterviewTurn {
-  id: string;
-  round: RoundType;
+export interface EvaluationResult extends EvaluationScores {
+  strength: string;
+  improvement: string;
+}
+
+export interface InterviewQnA {
+  id: number;
   question: string;
-  answer: string | null;
-  evaluation: EvaluationMetrics | null;
-  timestamp: number;
-  timeTakenMs: number; // Time taken to answer in ms
+  answer: string;
+  evaluation: EvaluationResult;
 }
 
-export interface InterviewConfig {
-  jobRole: string;
-  experienceLevel: 'Junior' | 'Mid' | 'Senior' | 'Lead';
-  topic: string;
-  questionsPerRound: number;
+export interface FinalReport {
+  averageScores: EvaluationScores;
+  strengths: string[];
+  improvements: string[];
+  summary: string;
 }
 
 export enum AppState {
-  SETUP,
-  INTERVIEW,
-  REPORT,
+  WELCOME = 'WELCOME',
+  INTERVIEW = 'INTERVIEW',
+  SCORECARD = 'SCORECARD',
 }
+
+export const MAX_QUESTIONS = 5;
