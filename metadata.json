@@ -1,0 +1,5 @@
+{
+  "name": "IntervueAI",
+  "description": "An intelligent interview agent that conducts technical interviews, evaluates responses in real-time, and generates comprehensive performance scorecards.",
+  "requestFramePermissions": []
+}
